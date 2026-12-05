@@ -176,7 +176,11 @@ class CatalogueScanTests(unittest.TestCase):
         username = f"staff-{uuid.uuid4().hex}"
         try:
             with self.authenticated_client() as client:
-                client.get("/users")
+                dashboard = client.get("/")
+                self.assertIn(b"Manage logins", dashboard.data)
+                manage_logins = client.get("/users")
+                self.assertIn(b'name="username"', manage_logins.data)
+                self.assertIn(b'name="password"', manage_logins.data)
                 response = client.post("/users", data={
                     "csrf_token": self.csrf_token(client),
                     "username": username,

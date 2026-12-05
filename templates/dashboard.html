@@ -4,7 +4,10 @@
 {% block content %}
 <div class="welcome-row">
   <div><h2>Your business at a glance.</h2><p>Manage catalogue items, calculate markups and keep pricing organised.</p></div>
-  <a class="btn primary" href="{{ url_for('snipper') }}">＋ Scan catalogue</a>
+  <div class="button-row">
+    {% if can_manage_users %}<a class="btn secondary" href="{{ url_for('users') }}">Manage logins</a>{% endif %}
+    <a class="btn primary" href="{{ url_for('snipper') }}">＋ Scan catalogue</a>
+  </div>
 </div>
 <div class="stats">
   <article class="stat"><div class="stat-label">TOTAL ITEMS <span>▤</span></div><strong>{{ count }}</strong><small>Units in your catalogue</small></article>
