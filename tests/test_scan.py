@@ -1,12 +1,30 @@
 import io
-import json
-import os
 import unittest
 from unittest.mock import patch
 
 from PIL import Image
 
-from app import Item, app, db
+from app import Item, app, db, pytesseract
+
+
+def fake_ocr_data():
+    words = [
+        ("Ring", 120, 100, 60, 24),
+        ("$8000", 170, 310, 60, 30),
+        ("Ring", 520, 100, 60, 24),
+        ("$8000", 570, 310, 60, 30),
+        ("Watch", 920, 100, 60, 24),
+        ("$", 970, 310, 20, 30),
+        ("12000", 990, 310, 60, 30),
+    ]
+    return {
+        "text": [word[0] for word in words],
+        "left": [word[1] for word in words],
+        "top": [word[2] for word in words],
+        "width": [word[3] for word in words],
+        "height": [word[4] for word in words],
+        "conf": ["95"] * len(words),
+    }
 
 
 class CatalogueScanTests(unittest.TestCase):
@@ -16,50 +34,13 @@ class CatalogueScanTests(unittest.TestCase):
             db.session.remove()
             db.engine.dispose()
 
-    def test_scans_every_readable_card_and_uses_its_printed_price(self):
+    def test_scans_and_groups_cards_using_local_ocr(self):
         image_buffer = io.BytesIO()
-        Image.new("RGB", (200, 100), "black").save(image_buffer, format="PNG")
+        Image.new("RGB", (300, 100), "black").save(image_buffer, format="PNG")
         image_buffer.seek(0)
-        model_response = {
-            "candidates": [{
-                "content": {
-                    "parts": [{
-                        "text": json.dumps({
-                            "items": [
-                                {
-                                    "name": "Gold ring",
-                                    "price": 8000,
-                                    "box": [0, 0, 490, 490],
-                                    "confidence": 0.99,
-                                },
-                                {
-                                    "name": "Unreadable price",
-                                    "price": 0,
-                                    "box": [0, 500, 490, 1000],
-                                },
-                                {
-                                    "name": "Printed card",
-                                    "price": 12000,
-                                    "box": [500, 500, 1000, 1000],
-                                    "confidence": 0.95,
-                                },
-                                {
-                                    "name": "Gold ring",
-                                    "price": 8000,
-                                    "box": [0, 0, 490, 490],
-                                    "confidence": 0.99,
-                                },
-                            ]
-                        }),
-                    }]
-                }
-            }]
-        }
 
-        with app.test_client() as client, patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}):
-            with patch("app.requests.post") as post:
-                post.return_value.json.return_value = model_response
-                post.return_value.raise_for_status.return_value = None
+        with app.test_client() as client:
+            with patch("app.pytesseract.image_to_data", return_value=fake_ocr_data()) as ocr:
                 response = client.post(
                     "/api/scan",
                     data={"image": (image_buffer, "catalogue.png")},
@@ -68,12 +49,30 @@ class CatalogueScanTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         items = response.get_json()["items"]
-        self.assertEqual([item["name"] for item in items], ["Gold ring", "Printed card"])
+        self.assertEqual([item["name"] for item in items], ["Ring", "Watch"])
         self.assertEqual([item["cost"] for item in items], ["8000", "12000"])
         self.assertEqual([item["quantity"] for item in items], [2, 1])
-        prompt = post.call_args.kwargs["json"]["contents"][0]["parts"][0]["text"]
-        self.assertIn("printed price is the only source", prompt)
-        self.assertIn("never use it to guess the price", prompt)
+        self.assertEqual(ocr.call_args.kwargs["config"], "--psm 11")
+        self.assertEqual(ocr.call_args.kwargs["output_type"], pytesseract.Output.DICT)
+
+    def test_returns_clear_error_when_local_tesseract_is_missing(self):
+        image_buffer = io.BytesIO()
+        Image.new("RGB", (100, 100), "black").save(image_buffer, format="PNG")
+        image_buffer.seek(0)
+
+        with app.test_client() as client:
+            with patch(
+                "app.pytesseract.image_to_data",
+                side_effect=pytesseract.TesseractNotFoundError(),
+            ):
+                response = client.post(
+                    "/api/scan",
+                    data={"image": (image_buffer, "catalogue.png")},
+                    content_type="multipart/form-data",
+                )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("local OCR engine is unavailable", response.get_json()["error"])
 
     def test_saving_same_item_increases_quantity_instead_of_adding_a_row(self):
         name = "Quantity test ring"

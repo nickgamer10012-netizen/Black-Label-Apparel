@@ -6,7 +6,7 @@ let sourceImage = null;
 let selection = null;
 let dragStart = null;
 let selectedBlob = null;
-let aiItems = [];
+let scanItems = [];
 
 function draw() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -190,7 +190,7 @@ document.getElementById('item-form').addEventListener('submit', async event => {
   }
 });
 
-document.getElementById('ai-scan').addEventListener('click', async event => {
+document.getElementById('ocr-scan').addEventListener('click', async event => {
   const files = Array.from(fileInput.files || []);
   const status = document.getElementById('scan-status');
   if (!files.length) {
@@ -200,7 +200,7 @@ document.getElementById('ai-scan').addEventListener('click', async event => {
 
   const button = event.currentTarget;
   button.disabled = true;
-  aiItems = [];
+  scanItems = [];
   const failures = [];
   for (let index = 0; index < files.length; index += 1) {
     const file = files[index];
@@ -213,27 +213,27 @@ document.getElementById('ai-scan').addEventListener('click', async event => {
         error: `The server returned HTTP ${response.status}.`
       }));
       if (!response.ok) throw Error(data.error || `Scan failed with HTTP ${response.status}.`);
-      aiItems.push(...(data.items || []).map(item => ({ ...item, source: file.name })));
+      scanItems.push(...(data.items || []).map(item => ({ ...item, source: file.name })));
     } catch (error) {
       failures.push(`${file.name}: ${error.message}`);
     }
     renderResults();
   }
-  const summary = `Scan complete. ${aiItems.length} item(s) detected in ${files.length} photo(s).`;
+  const summary = `Scan complete. ${scanItems.length} item(s) detected in ${files.length} photo(s).`;
   status.textContent = failures.length ? `${summary} Could not scan: ${failures.join(' ')}` : summary;
   button.disabled = false;
 });
 
 function renderResults() {
-  document.getElementById('result-count').textContent = `${aiItems.length} detected`;
+  document.getElementById('result-count').textContent = `${scanItems.length} detected`;
   const root = document.getElementById('results-list');
   root.innerHTML = '';
-  if (!aiItems.length) {
+  if (!scanItems.length) {
     root.innerHTML = '<div class="muted-empty">No readable items were found. Try a clearer screenshot.</div>';
     return;
   }
 
-  aiItems.forEach(item => {
+  scanItems.forEach(item => {
     const row = document.createElement('div');
     row.className = 'result-row';
     const image = document.createElement('img');

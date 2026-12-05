@@ -1,11 +1,12 @@
-import os, io, csv, json, base64, secrets
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import os, io, csv, base64, secrets, re
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime, timezone
 from functools import wraps
 from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify, Response
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import inspect, text
-from PIL import Image
+from PIL import Image, ImageEnhance, ImageOps, UnidentifiedImageError
+import pytesseract
 import requests
 
 app = Flask(__name__)
@@ -94,60 +95,222 @@ def dashboard():
 @app.route("/snipper")
 @login_required
 def snipper():
-    return render_template("snipper.html", gemini_ready=bool(os.getenv("GEMINI_API_KEY")))
+    return render_template("snipper.html")
+
+def _read_ocr_tokens(image):
+    scale = max(1, min(4, 1800 / max(image.size)))
+    width = max(1, round(image.width * scale))
+    height = max(1, round(image.height * scale))
+    prepared = ImageOps.autocontrast(ImageOps.grayscale(image))
+    prepared = ImageEnhance.Contrast(prepared).enhance(1.5)
+    if (width, height) != image.size:
+        prepared = prepared.resize((width, height), Image.Resampling.LANCZOS)
+    scale_x = width / image.width
+    scale_y = height / image.height
+    data = pytesseract.image_to_data(
+        prepared,
+        config="--psm 11",
+        output_type=pytesseract.Output.DICT,
+    )
+    tokens = []
+    for index, text_value in enumerate(data["text"]):
+        text_value = text_value.strip()
+        if not text_value:
+            continue
+        try:
+            confidence = float(data["conf"][index])
+            if confidence < 0:
+                continue
+            x = int(float(data["left"][index]) / scale_x)
+            y = int(float(data["top"][index]) / scale_y)
+            token_width = max(1, int(float(data["width"][index]) / scale_x))
+            token_height = max(1, int(float(data["height"][index]) / scale_y))
+        except (ValueError, TypeError, IndexError):
+            continue
+        tokens.append({
+            "text": text_value,
+            "x": x,
+            "y": y,
+            "width": token_width,
+            "height": token_height,
+            "confidence": confidence,
+        })
+    return tokens
+
+def _read_prices(tokens):
+    prices = []
+    consumed = set()
+    numeric_pattern = re.compile(r"[0-9][0-9,]*(?:\.[0-9]{1,2})?")
+    for index, token in enumerate(tokens):
+        if index in consumed:
+            continue
+        text_value = re.sub(r"\s+", "", token["text"])
+        match = re.fullmatch(r"\$([0-9][0-9,]*(?:\.[0-9]{1,2})?)", text_value)
+        amount_text = match.group(1) if match else None
+        right_token = None
+        if text_value == "$":
+            nearby = []
+            for candidate_index, candidate in enumerate(tokens):
+                if candidate_index == index or candidate_index in consumed:
+                    continue
+                candidate_text = re.sub(r"\s+", "", candidate["text"])
+                if not numeric_pattern.fullmatch(candidate_text):
+                    continue
+                gap = candidate["x"] - (token["x"] + token["width"])
+                vertical_gap = abs(
+                    (candidate["y"] + candidate["height"] / 2)
+                    - (token["y"] + token["height"] / 2)
+                )
+                if -2 <= gap <= max(8, token["height"] * 1.5) and vertical_gap <= max(
+                    4, token["height"]
+                ):
+                    nearby.append((gap, candidate_index, candidate_text))
+            if nearby:
+                _, candidate_index, amount_text = min(nearby)
+                right_token = tokens[candidate_index]
+                consumed.add(candidate_index)
+        if not amount_text:
+            continue
+        try:
+            cost = Decimal(amount_text.replace(",", ""))
+        except InvalidOperation:
+            continue
+        if cost <= 0 or cost > Decimal("999999999"):
+            continue
+        if right_token:
+            left = min(token["x"], right_token["x"])
+            top = min(token["y"], right_token["y"])
+            right = max(token["x"] + token["width"], right_token["x"] + right_token["width"])
+            bottom = max(token["y"] + token["height"], right_token["y"] + right_token["height"])
+            confidence = min(token["confidence"], right_token["confidence"])
+        else:
+            left, top = token["x"], token["y"]
+            right = left + token["width"]
+            bottom = top + token["height"]
+            confidence = token["confidence"]
+        prices.append({
+            "cost": cost,
+            "x": (left + right) / 2,
+            "y": (top + bottom) / 2,
+            "confidence": confidence,
+        })
+    return prices
+
+def _cluster_centers(values, tolerance):
+    groups = []
+    for value in sorted(values):
+        if not groups or value - sum(groups[-1]) / len(groups[-1]) > tolerance:
+            groups.append([value])
+        else:
+            groups[-1].append(value)
+    return [sum(group) / len(group) for group in groups]
+
+def _card_name(tokens, bounds):
+    x1, y1, x2, y2 = bounds
+    card_height = y2 - y1
+    words = []
+    for token in tokens:
+        center_x = token["x"] + token["width"] / 2
+        center_y = token["y"] + token["height"] / 2
+        if not (x1 <= center_x < x2 and y1 <= center_y < y1 + card_height * 0.68):
+            continue
+        word = re.sub(r"[^A-Za-z0-9'-]", "", token["text"])
+        if len(word) < 2 or not re.search(r"[A-Za-z]", word):
+            continue
+        if word.casefold() in {"open", "store"}:
+            continue
+        words.append((token["y"], token["x"], word))
+    words.sort()
+    name = " ".join(dict.fromkeys(word for _, _, word in words[:4]))
+    return name[:200]
+
+def _image_fingerprint(image):
+    small = ImageOps.grayscale(image).resize((9, 8), Image.Resampling.LANCZOS)
+    pixels = list(small.getdata())
+    fingerprint = 0
+    for y in range(8):
+        for x in range(8):
+            fingerprint = (fingerprint << 1) | int(
+                pixels[y * 9 + x] > pixels[y * 9 + x + 1]
+            )
+    return f"{fingerprint:016x}"
+
+def _catalogue_items(image):
+    tokens = _read_ocr_tokens(image)
+    prices = _read_prices(tokens)
+    if not prices:
+        return []
+
+    column_centers = _cluster_centers(
+        [price["x"] for price in prices], max(8, image.width * 0.04)
+    )
+    row_centers = _cluster_centers(
+        [price["y"] for price in prices], max(8, image.height * 0.04)
+    )
+    x_edges = [0] + [
+        int((left + right) / 2)
+        for left, right in zip(column_centers, column_centers[1:])
+    ] + [image.width]
+    y_edges = [0] + [
+        int((top + bottom) / 2)
+        for top, bottom in zip(row_centers, row_centers[1:])
+    ] + [image.height]
+
+    results = {}
+    for price in prices:
+        column = min(range(len(column_centers)), key=lambda index: abs(column_centers[index] - price["x"]))
+        row = min(range(len(row_centers)), key=lambda index: abs(row_centers[index] - price["y"]))
+        x1, x2 = x_edges[column], x_edges[column + 1]
+        y1, y2 = y_edges[row], y_edges[row + 1]
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            continue
+        card = image.crop((x1, y1, x2, y2))
+        art = card.crop((
+            int(card.width * 0.12),
+            int(card.height * 0.08),
+            max(1, int(card.width * 0.88)),
+            max(1, int(card.height * 0.72)),
+        ))
+        name = _card_name(tokens, (x1, y1, x2, y2))
+        if not name:
+            name = f"Unidentified item {_image_fingerprint(art)[:8]}"
+        item_image = card.crop((0, 0, card.width, max(1, int(card.height * 0.78))))
+        output = io.BytesIO()
+        item_image.save(output, format="JPEG", quality=88)
+        key = (" ".join(name.casefold().split()), price["cost"])
+        if key in results:
+            results[key]["quantity"] += 1
+        else:
+            results[key] = {
+                "name": name,
+                "cost": format(price["cost"], "f"),
+                "markup": "25",
+                "quantity": 1,
+                "confidence": round(max(0, min(100, price["confidence"])) / 100, 2),
+                "image": base64.b64encode(output.getvalue()).decode(),
+            }
+    return list(results.values())
 
 @app.route("/api/scan", methods=["POST"])
 @login_required
 def scan():
-    if not os.getenv("GEMINI_API_KEY"):
-        return jsonify(error="Add GEMINI_API_KEY to your Render environment variables first."), 400
     f = request.files.get("image")
     if not f:
         return jsonify(error="Choose a catalogue image first."), 400
     try:
         image = Image.open(f.stream).convert("RGB")
-        original_w, original_h = image.size
-        preview = image.copy()
-        preview.thumbnail((1800, 1800), Image.Resampling.LANCZOS)
-        buf=io.BytesIO(); preview.save(buf, format="JPEG", quality=88)
-        prompt = """Perform OCR and item detection on this shop catalogue screenshot. It may contain a dense grid of bordered item cards. Scan every row from top to bottom and every card in each row from left to right, returning each visible card exactly once.
-
-For each card, visually identify the pictured item and read the price printed on that same card (usually below the picture). The printed price is the only source of the price: do not infer or look up a price from a logo, brand, item identity, market value, or a neighboring card. Ignore decorative currency symbols that are not part of the price label. Keep the printed amount exact, including all digits; return it as a number without a currency sign or thousands separators. If the item's logo or label is readable, include it in the short item description, but never use it to guess the price. Use consistent short names for visually identical items across cards and photos, favoring readable brand or model text. Skip a card only when its price cannot be read; never guess.
-
-Return ONLY JSON in this shape: {"items":[{"name":"short visual description","price":8000,"box":[ymin,xmin,ymax,xmax],"confidence":0.95}]}. The box must enclose that individual card, including its item and printed price label. Coordinates are normalized 0-1000 relative to the supplied image. Confidence is 0-1 and reflects how clearly the printed price can be read. Include all readable cards, including cards in the last or partially visible row."""
-        body={"contents":[{"parts":[{"text":prompt},{"inline_data":{"mime_type":"image/jpeg","data":base64.b64encode(buf.getvalue()).decode()}}]}],
-              "generationConfig":{"temperature":0.1,"responseMimeType":"application/json"}}
-        r=requests.post("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
-                        params={"key":os.environ["GEMINI_API_KEY"]},json=body,timeout=180)
-        r.raise_for_status()
-        raw=r.json()["candidates"][0]["content"]["parts"][0]["text"]
-        found=json.loads(raw).get("items",[])
-        results={}
-        for it in found:
-            try:
-                name=str(it.get("name","Unidentified item")).strip()[:200] or "Unidentified item"
-                cost=Decimal(str(it["price"]))
-                box=[max(0,min(1000,float(x))) for x in it["box"]]
-                if cost <= 0 or cost > Decimal("999999999") or len(box)!=4: continue
-                ymin,xmin,ymax,xmax=box
-                x1,y1=int(xmin/1000*original_w),int(ymin/1000*original_h)
-                x2,y2=int(xmax/1000*original_w),int(ymax/1000*original_h)
-                if x2-x1<8 or y2-y1<8: continue
-                crop=image.crop((x1,y1,x2,y2-max(1,int((y2-y1)*.22))))
-                out=io.BytesIO(); crop.save(out,format="JPEG",quality=88)
-                key=(" ".join(name.casefold().split()),cost)
-                if key in results:
-                    results[key]["quantity"] += 1
-                else:
-                    results[key]={"name":name,"cost":str(cost),"markup":"25","quantity":1,
-                                  "confidence":float(it.get("confidence",.5)),
-                                  "image":base64.b64encode(out.getvalue()).decode()}
-            except (ValueError,TypeError,KeyError,InvalidOperation): continue
-        return jsonify(items=list(results.values()))
-    except requests.RequestException as e:
-        return jsonify(error=f"Gemini request failed: {e}"), 502
-    except Exception as e:
+        return jsonify(items=_catalogue_items(image))
+    except pytesseract.TesseractNotFoundError:
+        app.logger.exception("Tesseract OCR executable was not found")
+        return jsonify(error="The local OCR engine is unavailable. Install Tesseract OCR and make sure it is on PATH."), 503
+    except pytesseract.TesseractError as e:
+        app.logger.exception("Tesseract OCR failed")
+        return jsonify(error=f"Local OCR failed: {e}"), 500
+    except (UnidentifiedImageError, OSError) as e:
         return jsonify(error=f"Could not scan that image: {e}"), 400
+    except Exception:
+        app.logger.exception("Unexpected local OCR scan failure")
+        return jsonify(error="Local OCR scan failed due to an internal error."), 500
 
 @app.route("/items")
 @login_required
@@ -245,7 +408,7 @@ def settings():
         else:
             session["sheets_url"]=url
             flash("Google Sheets URL saved in this browser session.","success")
-    return render_template("settings.html",sheets_url=session.get("sheets_url",""),gemini_ready=bool(os.getenv("GEMINI_API_KEY")))
+    return render_template("settings.html",sheets_url=session.get("sheets_url",""))
 
 @app.post("/api/sync")
 @login_required
