@@ -1,4 +1,5 @@
 const fileInput = document.getElementById('catalogue-file');
+const folderInput = document.getElementById('catalogue-folder');
 const canvas = document.getElementById('catalogue-canvas');
 const ctx = canvas.getContext('2d');
 const empty = document.getElementById('canvas-empty');
@@ -7,6 +8,7 @@ let selection = null;
 let dragStart = null;
 let selectedBlob = null;
 let scanItems = [];
+let selectedFiles = [];
 
 function draw() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -47,12 +49,30 @@ function loadFile(file) {
   img.src = URL.createObjectURL(file);
 }
 
+function photoName(file) {
+  return file.webkitRelativePath || file.name;
+}
+
 fileInput.addEventListener('change', () => {
-  const files = Array.from(fileInput.files || []);
-  if (!files.length) return;
-  loadFile(files[0]);
+  folderInput.value = '';
+  selectedFiles = Array.from(fileInput.files || []);
+  if (!selectedFiles.length) return;
+  loadFile(selectedFiles[0]);
   document.getElementById('scan-status').textContent =
-    files.length > 1 ? `${files.length} photos selected. The first is shown for manual cropping.` : '';
+    selectedFiles.length > 1 ? `${selectedFiles.length} photos selected. The first is shown for manual cropping.` : '';
+});
+
+folderInput.addEventListener('change', () => {
+  fileInput.value = '';
+  selectedFiles = Array.from(folderInput.files || []).filter(file => file.type.startsWith('image/'));
+  if (!selectedFiles.length) {
+    document.getElementById('scan-status').textContent = 'No image files were found in that folder.';
+    return;
+  }
+  loadFile(selectedFiles[0]);
+  const folderName = photoName(selectedFiles[0]).split('/')[0];
+  document.getElementById('scan-status').textContent =
+    `${selectedFiles.length} photos selected from ${folderName}.`;
 });
 
 const wrap = document.getElementById('canvas-wrap');
@@ -64,6 +84,8 @@ wrap.addEventListener('drop', event => {
   const transfer = new DataTransfer();
   files.forEach(file => transfer.items.add(file));
   fileInput.files = transfer.files;
+  folderInput.value = '';
+  selectedFiles = files;
   loadFile(files[0]);
   document.getElementById('scan-status').textContent =
     files.length > 1 ? `${files.length} photos selected. The first is shown for manual cropping.` : '';
@@ -191,7 +213,7 @@ document.getElementById('item-form').addEventListener('submit', async event => {
 });
 
 document.getElementById('ocr-scan').addEventListener('click', async event => {
-  const files = Array.from(fileInput.files || []);
+  const files = selectedFiles;
   const status = document.getElementById('scan-status');
   if (!files.length) {
     status.textContent = 'Upload or drop at least one catalogue photo first.';
@@ -204,7 +226,7 @@ document.getElementById('ocr-scan').addEventListener('click', async event => {
   const failures = [];
   for (let index = 0; index < files.length; index += 1) {
     const file = files[index];
-    status.textContent = `Reading printed prices in photo ${index + 1} of ${files.length}: ${file.name}`;
+    status.textContent = `Reading printed prices in photo ${index + 1} of ${files.length}: ${photoName(file)}`;
     const form = new FormData();
     form.append('image', file);
     try {
@@ -213,9 +235,9 @@ document.getElementById('ocr-scan').addEventListener('click', async event => {
         error: `The server returned HTTP ${response.status}.`
       }));
       if (!response.ok) throw Error(data.error || `Scan failed with HTTP ${response.status}.`);
-      scanItems.push(...(data.items || []).map(item => ({ ...item, source: file.name })));
+      scanItems.push(...(data.items || []).map(item => ({ ...item, source: photoName(file) })));
     } catch (error) {
-      failures.push(`${file.name}: ${error.message}`);
+      failures.push(`${photoName(file)}: ${error.message}`);
     }
     renderResults();
   }

@@ -91,6 +91,8 @@ class CatalogueScanTests(unittest.TestCase):
                 self.assertTrue(second.get_json()["merged"])
                 self.assertEqual(second.get_json()["quantity"], 3)
                 item_id = second.get_json()["id"]
+                self.assertIn(b"Black Label Apparel", client.get("/").data)
+                self.assertIn(b"Choose folder", client.get("/snipper").data)
                 edit_page = client.get(f"/items/{item_id}/edit")
                 self.assertEqual(edit_page.status_code, 200)
                 self.assertIn(b'value="3"', edit_page.data)

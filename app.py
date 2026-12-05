@@ -61,7 +61,7 @@ def login_required(fn):
 
 @app.context_processor
 def inject_globals():
-    return {"business_name": "Black Label", "currency": os.getenv("CURRENCY_SYMBOL", "$"),
+    return {"business_name": "Black Label Apparel", "currency": os.getenv("CURRENCY_SYMBOL", "$"),
             "login_enabled": bool(os.getenv("ADMIN_PASSWORD")), "authenticated": logged_in()}
 
 @app.route("/login", methods=["GET", "POST"])
