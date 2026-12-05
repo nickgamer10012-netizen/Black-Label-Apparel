@@ -1,0 +1,1 @@
+document.querySelectorAll('input[type="number"]').forEach(el=>el.addEventListener('input',()=>{}));
