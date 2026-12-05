@@ -2,12 +2,16 @@ import os, io, csv, base64, secrets, re
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime, timezone
 from functools import wraps
-from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify, Response, send_from_directory
+from urllib.parse import urlsplit
+from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify, Response, send_from_directory, abort
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import inspect, text
+from sqlalchemy.exc import IntegrityError
 from PIL import Image, ImageEnhance, ImageOps, UnidentifiedImageError
+from werkzeug.security import check_password_hash, generate_password_hash
 import pytesseract
 import requests
+from auth import ROLES, has_permission
 
 app = Flask(__name__)
 app.secret_key = os.getenv("SECRET_KEY", "change-this-secret-before-deploying")
@@ -18,6 +22,8 @@ app.config.update(
     SQLALCHEMY_DATABASE_URI=db_url,
     SQLALCHEMY_TRACK_MODIFICATIONS=False,
     MAX_CONTENT_LENGTH=18 * 1024 * 1024,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.getenv("SESSION_COOKIE_SECURE", "").lower() in {"1", "true", "yes"},
 )
 PAWN_SHOP_ITEMS_DIR = os.path.join(app.root_path, "pawn shop items")
 CATALOGUE_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -40,6 +46,18 @@ class Item(db.Model):
     def selling(self):
         return (self.cost + self.profit).quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
 
+class UserAccount(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    username = db.Column(db.String(80), nullable=False, unique=True, index=True)
+    password_hash = db.Column(db.String(256), nullable=False)
+    role = db.Column(db.String(32), nullable=False)
+    is_active = db.Column(db.Boolean, nullable=False, default=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
+    @property
+    def role_label(self):
+        return ROLES.get(self.role, {}).get("label", self.role.replace("_", " ").title())
+
 with app.app_context():
     db.create_all()
     item_columns = {column["name"] for column in inspect(db.engine).get_columns("item")}
@@ -49,9 +67,39 @@ with app.app_context():
             alter = "ALTER TABLE item ADD COLUMN IF NOT EXISTS quantity INTEGER NOT NULL DEFAULT 1"
         with db.engine.begin() as connection:
             connection.execute(text(alter))
+    bootstrap_password = os.getenv("ADMIN_PASSWORD")
+    if not UserAccount.query.first() and bootstrap_password:
+        owner_username = os.getenv("ADMIN_USERNAME", "owner").strip().lower()
+        if (
+            re.fullmatch(r"[a-z0-9][a-z0-9._@+-]{2,79}", owner_username)
+            and 12 <= len(bootstrap_password) <= 1024
+        ):
+            db.session.add(UserAccount(
+                username=owner_username,
+                password_hash=generate_password_hash(bootstrap_password),
+                role="owner",
+            ))
+            try:
+                db.session.commit()
+            except IntegrityError:
+                db.session.rollback()
+                if not UserAccount.query.first():
+                    raise
+        else:
+            app.logger.error("Initial owner account configuration is invalid")
+
+def current_user():
+    user_id = session.get("user_id")
+    if user_id is None:
+        return None
+    user = db.session.get(UserAccount, user_id)
+    if user is None or not user.is_active or user.role not in ROLES:
+        session.clear()
+        return None
+    return user
 
 def logged_in():
-    return not os.getenv("ADMIN_PASSWORD") or session.get("authenticated") is True
+    return current_user() is not None
 
 def login_required(fn):
     @wraps(fn)
@@ -61,29 +109,176 @@ def login_required(fn):
         return fn(*args, **kwargs)
     return wrapped
 
+def permission_required(permission):
+    def decorator(fn):
+        @wraps(fn)
+        def wrapped(*args, **kwargs):
+            user = current_user()
+            if user is None:
+                return redirect(url_for("login", next=request.path))
+            if not has_permission(user.role, permission):
+                abort(403)
+            return fn(*args, **kwargs)
+        return wrapped
+    return decorator
+
+def require_csrf_token():
+    token = session.get("csrf_token", "")
+    submitted = request.form.get("csrf_token", "") or request.headers.get("X-CSRF-Token", "")
+    if not token or not secrets.compare_digest(token, submitted):
+        abort(400)
+
 @app.context_processor
 def inject_globals():
-    return {"business_name": "Black Label Apparel", "currency": os.getenv("CURRENCY_SYMBOL", "$"),
-            "login_enabled": bool(os.getenv("ADMIN_PASSWORD")), "authenticated": logged_in()}
+    user = current_user()
+    csrf_token = session.setdefault("csrf_token", secrets.token_urlsafe(32))
+    return {
+        "business_name": "Black Label Apparel",
+        "currency": os.getenv("CURRENCY_SYMBOL", "$"),
+        "login_enabled": True,
+        "authenticated": user is not None,
+        "current_user": user,
+        "can_manage_users": user is not None and has_permission(user.role, "users.manage"),
+        "can_create_inventory": user is not None and has_permission(user.role, "inventory.create"),
+        "can_edit_inventory": user is not None and has_permission(user.role, "inventory.edit"),
+        "can_delete_inventory": user is not None and has_permission(user.role, "inventory.delete"),
+        "can_export_inventory": user is not None and has_permission(user.role, "inventory.export"),
+        "can_manage_settings": user is not None and has_permission(user.role, "settings.manage"),
+        "csrf_token": csrf_token,
+    }
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    if not os.getenv("ADMIN_PASSWORD"):
-        return redirect(url_for("dashboard"))
+    if not UserAccount.query.first():
+        app.logger.error("No user accounts are configured; refusing unauthenticated access")
+        return render_template("login.html", login_configured=False), 503
     if request.method == "POST":
-        if secrets.compare_digest(request.form.get("password", ""), os.getenv("ADMIN_PASSWORD", "")):
-            session["authenticated"] = True
-            return redirect(request.args.get("next") or url_for("dashboard"))
+        require_csrf_token()
+        username = request.form.get("username", "").strip().lower()
+        password = request.form.get("password", "")
+        user = UserAccount.query.filter_by(username=username).first()
+        if (
+            user
+            and user.is_active
+            and user.role in ROLES
+            and len(password) <= 1024
+            and check_password_hash(user.password_hash, password)
+        ):
+            session.clear()
+            session.permanent = False
+            session["user_id"] = user.id
+            session["csrf_token"] = secrets.token_urlsafe(32)
+            next_url = request.args.get("next", "")
+            parsed_next = urlsplit(next_url)
+            if (
+                not next_url.startswith("/")
+                or next_url.startswith("//")
+                or "\\" in next_url
+                or parsed_next.scheme
+                or parsed_next.netloc
+            ):
+                next_url = url_for("dashboard")
+            return redirect(next_url)
         flash("That password wasn't correct.", "error")
-    return render_template("login.html")
+    return render_template("login.html", login_configured=True)
 
 @app.post("/logout")
+@login_required
 def logout():
+    require_csrf_token()
     session.clear()
     return redirect(url_for("login"))
 
+def has_other_user_manager(excluded_user_id):
+    accounts = UserAccount.query.filter(
+        UserAccount.id != excluded_user_id,
+        UserAccount.is_active.is_(True),
+    ).all()
+    return any(has_permission(account.role, "users.manage") for account in accounts)
+
+@app.route("/users", methods=["GET", "POST"])
+@permission_required("users.manage")
+def users():
+    if request.method == "POST":
+        require_csrf_token()
+        username = request.form.get("username", "").strip().lower()
+        password = request.form.get("password", "")
+        role = request.form.get("role", "")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9._@+-]{2,79}", username):
+            flash("Use a username with 3-80 letters, numbers, or . _ @ + - characters.", "error")
+        elif not 12 <= len(password) <= 1024:
+            flash("Passwords must be 12-1024 characters.", "error")
+        elif role not in ROLES:
+            flash("Choose a valid rank.", "error")
+        elif UserAccount.query.filter_by(username=username).first():
+            flash("That username already exists.", "error")
+        else:
+            account = UserAccount(
+                username=username,
+                password_hash=generate_password_hash(password),
+                role=role,
+            )
+            db.session.add(account)
+            try:
+                db.session.commit()
+                flash(f"Added {username} as {account.role_label}.", "success")
+            except IntegrityError:
+                db.session.rollback()
+                flash("That username already exists.", "error")
+        return redirect(url_for("users"))
+    accounts = UserAccount.query.order_by(UserAccount.username.asc()).all()
+    return render_template("users.html", accounts=accounts, roles=ROLES)
+
+@app.post("/users/<int:user_id>/role")
+@permission_required("users.manage")
+def update_user_role(user_id):
+    require_csrf_token()
+    account = UserAccount.query.get_or_404(user_id)
+    role = request.form.get("role", "")
+    if role not in ROLES:
+        flash("Choose a valid rank.", "error")
+    elif (
+        account.is_active
+        and has_permission(account.role, "users.manage")
+        and not has_permission(role, "users.manage")
+        and not has_other_user_manager(account.id)
+    ):
+        flash("Keep at least one active Owner or Co Owner account.", "error")
+    else:
+        account.role = role
+        db.session.commit()
+        flash(f"Updated {account.username} to {account.role_label}.", "success")
+    return redirect(url_for("users"))
+
+@app.post("/users/<int:user_id>/status")
+@permission_required("users.manage")
+def update_user_status(user_id):
+    require_csrf_token()
+    account = UserAccount.query.get_or_404(user_id)
+    active_value = request.form.get("active")
+    if active_value not in {"true", "false"}:
+        flash("Choose a valid account status.", "error")
+        return redirect(url_for("users"))
+    active = active_value == "true"
+    actor = current_user()
+    if account.is_active and not active and account.id == actor.id:
+        flash("You cannot deactivate your own account.", "error")
+    elif (
+        account.is_active
+        and not active
+        and has_permission(account.role, "users.manage")
+        and not has_other_user_manager(account.id)
+    ):
+        flash("Keep at least one active Owner or Co Owner account.", "error")
+    else:
+        account.is_active = active
+        db.session.commit()
+        state = "activated" if active else "deactivated"
+        flash(f"{account.username} was {state}.", "success")
+    return redirect(url_for("users"))
+
 @app.route("/")
-@login_required
+@permission_required("inventory.view")
 def dashboard():
     items = Item.query.order_by(Item.created_at.desc()).limit(6).all()
     all_items = Item.query.all()
@@ -95,12 +290,12 @@ def dashboard():
                            potential_profit=total_sell-total_cost)
 
 @app.route("/snipper")
-@login_required
+@permission_required("inventory.scan")
 def snipper():
     return render_template("snipper.html")
 
 @app.route("/api/repository-photos")
-@login_required
+@permission_required("inventory.scan")
 def repository_photos():
     try:
         with os.scandir(PAWN_SHOP_ITEMS_DIR) as entries:
@@ -119,7 +314,7 @@ def repository_photos():
     ])
 
 @app.route("/api/repository-photos/<path:filename>")
-@login_required
+@permission_required("inventory.scan")
 def repository_photo(filename):
     if os.path.splitext(filename)[1].lower() not in CATALOGUE_IMAGE_EXTENSIONS:
         return jsonify(error="Unsupported photo type."), 404
@@ -320,7 +515,7 @@ def _catalogue_items(image):
     return list(results.values())
 
 @app.route("/api/scan", methods=["POST"])
-@login_required
+@permission_required("inventory.scan")
 def scan():
     f = request.files.get("image")
     if not f:
@@ -341,7 +536,7 @@ def scan():
         return jsonify(error="Local OCR scan failed due to an internal error."), 500
 
 @app.route("/items")
-@login_required
+@permission_required("inventory.view")
 def items():
     q=request.args.get("q","").strip()
     query=Item.query
@@ -363,8 +558,9 @@ def parse_item(data):
     return name,cost,markup,quantity
 
 @app.post("/api/items")
-@login_required
+@permission_required("inventory.create")
 def create_item():
+    require_csrf_token()
     try:
         name,cost,markup,quantity=parse_item(request.form)
         image=None
@@ -392,10 +588,11 @@ def create_item():
         return jsonify(error=str(e)),400
 
 @app.route("/items/<int:item_id>/edit",methods=["GET","POST"])
-@login_required
+@permission_required("inventory.edit")
 def edit_item(item_id):
     item=Item.query.get_or_404(item_id)
     if request.method=="POST":
+        require_csrf_token()
         try:
             item.name,item.cost,item.markup,item.quantity=parse_item(request.form)
             db.session.commit(); flash("Item updated.","success")
@@ -404,21 +601,22 @@ def edit_item(item_id):
     return render_template("edit_item.html",item=item)
 
 @app.post("/items/<int:item_id>/delete")
-@login_required
+@permission_required("inventory.delete")
 def delete_item(item_id):
+    require_csrf_token()
     item=Item.query.get_or_404(item_id); db.session.delete(item); db.session.commit()
     flash("Item deleted.","success")
     return redirect(url_for("items"))
 
 @app.get("/image/<int:item_id>")
-@login_required
+@permission_required("inventory.view")
 def item_image(item_id):
     item=Item.query.get_or_404(item_id)
     if not item.image: return "",404
     return Response(item.image,mimetype="image/jpeg")
 
 @app.get("/export.csv")
-@login_required
+@permission_required("inventory.export")
 def export_csv():
     output=io.StringIO(); writer=csv.writer(output)
     writer.writerow(["Item","Quantity","Original Unit Price","Markup %","Markup Amount Per Item","Selling Price Per Item","Date Added"])
@@ -427,9 +625,10 @@ def export_csv():
     return Response("\ufeff"+output.getvalue(),mimetype="text/csv",headers={"Content-Disposition":"attachment; filename=back-alley-items.csv"})
 
 @app.route("/settings",methods=["GET","POST"])
-@login_required
+@permission_required("settings.manage")
 def settings():
     if request.method=="POST":
+        require_csrf_token()
         url=request.form.get("sheets_url","").strip()
         if url and (not url.startswith("https://script.google.com/macros/s/") or not url.endswith("/exec")):
             flash("Use your deployed Google Apps Script URL ending in /exec.","error")
@@ -439,8 +638,9 @@ def settings():
     return render_template("settings.html",sheets_url=session.get("sheets_url",""))
 
 @app.post("/api/sync")
-@login_required
+@permission_required("settings.manage")
 def sync():
+    require_csrf_token()
     url=session.get("sheets_url","")
     if not url: return jsonify(error="Add your Google Sheets Apps Script /exec URL in Settings."),400
     rows=Item.query.order_by(Item.created_at.asc()).all()

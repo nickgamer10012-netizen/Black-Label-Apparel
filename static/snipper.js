@@ -3,12 +3,22 @@ const folderInput = document.getElementById('catalogue-folder');
 const canvas = document.getElementById('catalogue-canvas');
 const ctx = canvas.getContext('2d');
 const empty = document.getElementById('canvas-empty');
+const canCreateItems = document.body.dataset.canCreateItems === 'true';
+const csrfToken = document.body.dataset.csrfToken;
 let sourceImage = null;
 let selection = null;
 let dragStart = null;
 let selectedBlob = null;
 let scanItems = [];
 let selectedFiles = [];
+
+if (!canCreateItems) {
+  document.querySelectorAll('#item-form input, #item-form button').forEach(control => {
+    control.disabled = true;
+  });
+  document.getElementById('scan-status').textContent =
+    'Your rank can scan items but cannot save them to the catalogue.';
+}
 
 function draw() {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -206,7 +216,11 @@ async function saveItem(item) {
   form.set('markup', item.markup);
   form.set('quantity', item.quantity || 1);
   if (item.image) form.set('image', item.image);
-  const response = await fetch('/api/items', { method: 'POST', body: form });
+  const response = await fetch('/api/items', {
+    method: 'POST',
+    headers: { 'X-CSRF-Token': csrfToken },
+    body: form
+  });
   const data = await response.json();
   if (!response.ok) throw Error(data.error || 'Could not save item');
   return data;
@@ -310,6 +324,15 @@ function renderResults() {
     source.className = 'result-source';
     source.textContent = `From ${item.source}`;
     fields.append(name, cost, source, quantity);
+
+    if (!canCreateItems) {
+      const notice = document.createElement('small');
+      notice.className = 'result-source';
+      notice.textContent = 'Your rank can scan items but cannot save them.';
+      row.append(image, fields, notice);
+      root.append(row);
+      return;
+    }
 
     const save = document.createElement('button');
     save.className = 'btn primary';
