@@ -1,0 +1,42 @@
+# Black Label — Web Edition
+
+A browser-based rebuild of the supplied Windows Item Snipper application.
+
+## Included features
+- Dark responsive business dashboard with catalogue totals and potential profit.
+- Upload catalogue screenshots and manually drag to crop an item.
+- Gemini 2.5 Flash catalogue scan (server-side API key).
+- Review/edit AI-detected names and prices before saving.
+- Item catalogue with search, edit, delete and image thumbnails.
+- 25% default markup and live selling-price calculations.
+- CSV export.
+- Google Sheets sync using the supplied `Code.gs` Apps Script bridge.
+- Optional password-protected admin login.
+- SQLite locally; PostgreSQL when `DATABASE_URL` is configured.
+
+## Run locally
+1. Install Python 3.11+.
+2. In this folder run `python -m venv .venv`.
+3. Activate it, then run `pip install -r requirements.txt`.
+4. Copy `.env.example` to `.env` and set values.
+5. Run `python app.py` and visit http://localhost:5000.
+
+## Deploy to Render
+1. Push this folder to a new GitHub repository.
+2. In Render choose **New + → Blueprint** and connect that repository, or create a Python Web Service.
+3. Use build command `pip install -r requirements.txt` and start command `gunicorn app:app`.
+4. Add environment variables:
+   - `SECRET_KEY`: a long random secret.
+   - `ADMIN_PASSWORD`: a strong admin password.
+   - `GEMINI_API_KEY`: Google AI Studio key (optional, enables AI scan).
+   - `DATABASE_URL`: PostgreSQL connection string (recommended for durable data).
+5. Deploy and open the Render URL.
+
+### Important storage note
+The default SQLite database is suitable for local testing. Render's normal web-service filesystem is ephemeral. For durable catalogue data and images, configure a managed PostgreSQL database with `DATABASE_URL`. This app stores item images as database blobs.
+
+### Google Sheets
+Deploy the supplied `Code.gs` in the target Google Sheet as a Web App. Paste its `/exec` URL into Settings & Sync. The sync appends rows, so repeated syncs append duplicates; use it as a manual export/snapshot unless you extend the Apps Script with de-duplication.
+
+### Security
+Set `ADMIN_PASSWORD` before sharing the site. If unset, login is disabled. Keep API keys and secrets in Render environment variables, never in GitHub. Use a unique `SECRET_KEY`. Do not commit `.env`.
