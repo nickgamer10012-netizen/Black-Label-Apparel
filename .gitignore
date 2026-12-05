@@ -4,4 +4,3 @@ __pycache__/
 .env
 instance/
 *.db
-pawn shop items/
