@@ -4,8 +4,9 @@ A browser-based rebuild of the supplied Windows Item Snipper application.
 
 ## Included features
 - Dark responsive business dashboard with catalogue totals and potential profit.
-- Upload catalogue screenshots and manually drag to crop an item.
-- Gemini 2.5 Flash catalogue scan (server-side API key).
+- Upload one or more catalogue screenshots and manually drag to crop an item.
+- Gemini 2.5 Flash OCR scan of every item card and its printed price in each photo (server-side API key).
+- Duplicate item names with the same unit price and markup are combined into one catalogue row with a quantity.
 - Review/edit AI-detected names and prices before saving.
 - Item catalogue with search, edit, delete and image thumbnails.
 - 25% default markup and live selling-price calculations.

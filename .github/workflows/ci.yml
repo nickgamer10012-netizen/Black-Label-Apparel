@@ -22,3 +22,4 @@ jobs:
         run: |
           python -m compileall -q app.py
           python -c "from app import app; c=app.test_client(); assert c.get('/health').status_code == 200; assert c.get('/').status_code == 200"
+          python -m unittest discover -s tests -v

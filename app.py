@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from functools import wraps
 from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify, Response
 from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import inspect, text
 from PIL import Image
 import requests
 
@@ -24,6 +25,7 @@ class Item(db.Model):
     name = db.Column(db.String(200), nullable=False)
     cost = db.Column(db.Numeric(12, 2), nullable=False)
     markup = db.Column(db.Numeric(7, 2), nullable=False, default=Decimal("25"))
+    quantity = db.Column(db.Integer, nullable=False, default=1, server_default="1")
     image = db.Column(db.LargeBinary)
     confidence = db.Column(db.Float)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
@@ -37,6 +39,13 @@ class Item(db.Model):
 
 with app.app_context():
     db.create_all()
+    item_columns = {column["name"] for column in inspect(db.engine).get_columns("item")}
+    if "quantity" not in item_columns:
+        alter = "ALTER TABLE item ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1"
+        if db.engine.dialect.name == "postgresql":
+            alter = "ALTER TABLE item ADD COLUMN IF NOT EXISTS quantity INTEGER NOT NULL DEFAULT 1"
+        with db.engine.begin() as connection:
+            connection.execute(text(alter))
 
 def logged_in():
     return not os.getenv("ADMIN_PASSWORD") or session.get("authenticated") is True
@@ -75,9 +84,10 @@ def logout():
 def dashboard():
     items = Item.query.order_by(Item.created_at.desc()).limit(6).all()
     all_items = Item.query.all()
-    total_cost = sum((i.cost for i in all_items), Decimal("0"))
-    total_sell = sum((i.selling for i in all_items), Decimal("0"))
-    return render_template("dashboard.html", items=items, count=len(all_items),
+    total_cost = sum((i.cost * i.quantity for i in all_items), Decimal("0"))
+    total_sell = sum((i.selling * i.quantity for i in all_items), Decimal("0"))
+    return render_template("dashboard.html", items=items,
+                           count=sum(i.quantity for i in all_items),
                            total_cost=total_cost, total_sell=total_sell,
                            potential_profit=total_sell-total_cost)
 
@@ -100,7 +110,11 @@ def scan():
         preview = image.copy()
         preview.thumbnail((1800, 1800), Image.Resampling.LANCZOS)
         buf=io.BytesIO(); preview.save(buf, format="JPEG", quality=88)
-        prompt = """Analyse this shop catalogue screenshot. Find every clearly visible separate item card with an item illustration and readable dollar price. Return ONLY JSON: {"items":[{"name":"short visual description","price":8000,"box":[ymin,xmin,ymax,xmax],"confidence":0.95}]}. Coordinates are normalized 0-1000 relative to the supplied image. Do not merge cards, guess unreadable prices, or invent details. Include all visible rows and columns."""
+        prompt = """Perform OCR and item detection on this shop catalogue screenshot. It may contain a dense grid of bordered item cards. Scan every row from top to bottom and every card in each row from left to right, returning each visible card exactly once.
+
+For each card, visually identify the pictured item and read the price printed on that same card (usually below the picture). The printed price is the only source of the price: do not infer or look up a price from a logo, brand, item identity, market value, or a neighboring card. Ignore decorative currency symbols that are not part of the price label. Keep the printed amount exact, including all digits; return it as a number without a currency sign or thousands separators. If the item's logo or label is readable, include it in the short item description, but never use it to guess the price. Use consistent short names for visually identical items across cards and photos, favoring readable brand or model text. Skip a card only when its price cannot be read; never guess.
+
+Return ONLY JSON in this shape: {"items":[{"name":"short visual description","price":8000,"box":[ymin,xmin,ymax,xmax],"confidence":0.95}]}. The box must enclose that individual card, including its item and printed price label. Coordinates are normalized 0-1000 relative to the supplied image. Confidence is 0-1 and reflects how clearly the printed price can be read. Include all readable cards, including cards in the last or partially visible row."""
         body={"contents":[{"parts":[{"text":prompt},{"inline_data":{"mime_type":"image/jpeg","data":base64.b64encode(buf.getvalue()).decode()}}]}],
               "generationConfig":{"temperature":0.1,"responseMimeType":"application/json"}}
         r=requests.post("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
@@ -108,23 +122,28 @@ def scan():
         r.raise_for_status()
         raw=r.json()["candidates"][0]["content"]["parts"][0]["text"]
         found=json.loads(raw).get("items",[])
-        results=[]
+        results={}
         for it in found:
             try:
                 name=str(it.get("name","Unidentified item")).strip()[:200] or "Unidentified item"
                 cost=Decimal(str(it["price"]))
                 box=[max(0,min(1000,float(x))) for x in it["box"]]
-                if cost < 0 or len(box)!=4: continue
+                if cost <= 0 or cost > Decimal("999999999") or len(box)!=4: continue
                 ymin,xmin,ymax,xmax=box
                 x1,y1=int(xmin/1000*original_w),int(ymin/1000*original_h)
                 x2,y2=int(xmax/1000*original_w),int(ymax/1000*original_h)
                 if x2-x1<8 or y2-y1<8: continue
                 crop=image.crop((x1,y1,x2,y2-max(1,int((y2-y1)*.22))))
                 out=io.BytesIO(); crop.save(out,format="JPEG",quality=88)
-                results.append({"name":name,"cost":str(cost),"markup":"25","confidence":float(it.get("confidence",.5)),
-                                "image":base64.b64encode(out.getvalue()).decode()})
+                key=(" ".join(name.casefold().split()),cost)
+                if key in results:
+                    results[key]["quantity"] += 1
+                else:
+                    results[key]={"name":name,"cost":str(cost),"markup":"25","quantity":1,
+                                  "confidence":float(it.get("confidence",.5)),
+                                  "image":base64.b64encode(out.getvalue()).decode()}
             except (ValueError,TypeError,KeyError,InvalidOperation): continue
-        return jsonify(items=results)
+        return jsonify(items=list(results.values()))
     except requests.RequestException as e:
         return jsonify(error=f"Gemini request failed: {e}"), 502
     except Exception as e:
@@ -143,22 +162,41 @@ def parse_item(data):
     name=str(data.get("name","")).strip()[:200]
     cost=Decimal(str(data.get("cost","")))
     markup=Decimal(str(data.get("markup","25")))
+    try:
+        quantity=int(data.get("quantity","1"))
+    except (TypeError,ValueError):
+        raise ValueError("Enter a whole-number quantity greater than zero.")
     if not name: raise ValueError("Enter an item name.")
     if cost <= 0 or markup < 0 or cost > Decimal("999999999"): raise ValueError("Enter a valid cost greater than zero and a non-negative markup.")
-    return name,cost,markup
+    if quantity < 1 or quantity > 1000000: raise ValueError("Quantity must be between 1 and 1,000,000.")
+    return name,cost,markup,quantity
 
 @app.post("/api/items")
 @login_required
 def create_item():
     try:
-        name,cost,markup=parse_item(request.form)
+        name,cost,markup,quantity=parse_item(request.form)
         image=None
         if request.form.get("image"):
             image=base64.b64decode(request.form["image"])
             if len(image)>5*1024*1024: raise ValueError("Item image is too large.")
-        item=Item(name=name,cost=cost,markup=markup,image=image)
-        db.session.add(item); db.session.commit()
-        return jsonify(ok=True,id=item.id)
+        item=Item.query.filter(
+            db.func.lower(Item.name)==name.lower(),
+            Item.cost==cost,
+            Item.markup==markup,
+        ).first()
+        merged=bool(item)
+        if item:
+            if item.quantity + quantity > 1000000:
+                raise ValueError("Combined quantity cannot exceed 1,000,000.")
+            item.quantity += quantity
+            if image and not item.image:
+                item.image=image
+        else:
+            item=Item(name=name,cost=cost,markup=markup,quantity=quantity,image=image)
+            db.session.add(item)
+        db.session.commit()
+        return jsonify(ok=True,id=item.id,quantity=item.quantity,merged=merged)
     except Exception as e:
         return jsonify(error=str(e)),400
 
@@ -168,7 +206,7 @@ def edit_item(item_id):
     item=Item.query.get_or_404(item_id)
     if request.method=="POST":
         try:
-            item.name,item.cost,item.markup=parse_item(request.form)
+            item.name,item.cost,item.markup,item.quantity=parse_item(request.form)
             db.session.commit(); flash("Item updated.","success")
             return redirect(url_for("items"))
         except Exception as e: flash(str(e),"error")
@@ -192,9 +230,9 @@ def item_image(item_id):
 @login_required
 def export_csv():
     output=io.StringIO(); writer=csv.writer(output)
-    writer.writerow(["Item","Original Price","Markup %","Markup Amount","Selling Price","Date Added"])
+    writer.writerow(["Item","Quantity","Original Unit Price","Markup %","Markup Amount Per Item","Selling Price Per Item","Date Added"])
     for i in Item.query.order_by(Item.created_at.desc()).all():
-        writer.writerow([i.name,f"{i.cost:.2f}",f"{i.markup:.2f}",f"{i.profit:.2f}",f"{i.selling:.2f}",i.created_at.isoformat()])
+        writer.writerow([i.name,i.quantity,f"{i.cost:.2f}",f"{i.markup:.2f}",f"{i.profit:.2f}",f"{i.selling:.2f}",i.created_at.isoformat()])
     return Response("\ufeff"+output.getvalue(),mimetype="text/csv",headers={"Content-Disposition":"attachment; filename=back-alley-items.csv"})
 
 @app.route("/settings",methods=["GET","POST"])
@@ -216,7 +254,7 @@ def sync():
     if not url: return jsonify(error="Add your Google Sheets Apps Script /exec URL in Settings."),400
     rows=Item.query.order_by(Item.created_at.asc()).all()
     if not rows: return jsonify(error="There are no items to sync."),400
-    payload={"action":"appendItems","items":[{"name":i.name,"cost":float(i.cost),"markup":float(i.markup)} for i in rows]}
+    payload={"action":"appendItems","items":[{"name":i.name,"cost":float(i.cost),"markup":float(i.markup),"quantity":i.quantity} for i in rows]}
     try:
         r=requests.post(url,json=payload,timeout=30); r.raise_for_status()
         result=r.json()

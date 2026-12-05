@@ -1,21 +1,294 @@
-const fileInput=document.getElementById('catalogue-file'), canvas=document.getElementById('catalogue-canvas'), ctx=canvas.getContext('2d'), empty=document.getElementById('canvas-empty');
-let sourceImage=null, selection=null, dragStart=null, selectedBlob=null, aiItems=[];
-function draw(){ctx.clearRect(0,0,canvas.width,canvas.height);if(!sourceImage)return;const scale=Math.min(canvas.width/sourceImage.width,canvas.height/sourceImage.height);const w=sourceImage.width*scale,h=sourceImage.height*scale,x=(canvas.width-w)/2,y=(canvas.height-h)/2;canvas._map={scale,x,y};ctx.drawImage(sourceImage,x,y,w,h);if(selection){ctx.strokeStyle='#d8aa54';ctx.lineWidth=3;ctx.strokeRect(selection.x,selection.y,selection.w,selection.h);ctx.fillStyle='rgba(216,170,84,.16)';ctx.fillRect(selection.x,selection.y,selection.w,selection.h);}}
-function fit(){const rect=canvas.parentElement.getBoundingClientRect();canvas.width=Math.max(320,rect.width*devicePixelRatio);canvas.height=Math.max(250,rect.height*devicePixelRatio);draw();}
-function loadFile(file){if(!file)return;const img=new Image();img.onload=()=>{sourceImage=img;selection=null;selectedBlob=null;empty.style.display='none';fit();};img.src=URL.createObjectURL(file);}
-fileInput.addEventListener('change',e=>loadFile(e.target.files[0]));
-const wrap=document.getElementById('canvas-wrap');wrap.addEventListener('dragover',e=>e.preventDefault());wrap.addEventListener('drop',e=>{e.preventDefault();loadFile(e.dataTransfer.files[0]);});
-function pos(e){const r=canvas.getBoundingClientRect();return {x:(e.clientX-r.left)*devicePixelRatio,y:(e.clientY-r.top)*devicePixelRatio};}
-canvas.addEventListener('pointerdown',e=>{if(!sourceImage)return;dragStart=pos(e);selection=null;canvas.setPointerCapture(e.pointerId);});
-canvas.addEventListener('pointermove',e=>{if(!dragStart)return;const p=pos(e);selection={x:Math.min(p.x,dragStart.x),y:Math.min(p.y,dragStart.y),w:Math.abs(p.x-dragStart.x),h:Math.abs(p.y-dragStart.y)};draw();});
-canvas.addEventListener('pointerup',()=>{if(!dragStart)return;dragStart=null;if(!selection||selection.w<5||selection.h<5){selection=null;selectedBlob=null;draw();return;}const m=canvas._map, sx=(selection.x-m.x)/m.scale,sy=(selection.y-m.y)/m.scale,sw=selection.w/m.scale,sh=selection.h/m.scale;const c=document.createElement('canvas');c.width=sw;c.height=sh;c.getContext('2d').drawImage(sourceImage,sx,sy,sw,sh,0,0,sw,sh);c.toBlob(b=>selectedBlob=b,'image/jpeg',.9);draw();});
-document.getElementById('clear-crop').onclick=()=>{selection=null;selectedBlob=null;draw();};
-const money=n=>new Intl.NumberFormat('en-NZ',{style:'currency',currency:'NZD'}).format(Number(n)||0);
-function calc(){const c=Number(document.getElementById('item-cost').value)||0,m=Number(document.getElementById('item-markup').value)||0;document.getElementById('profit-value').textContent=money(c*m/100);document.getElementById('sell-value').textContent=money(c*(1+m/100));}
-document.getElementById('item-cost').addEventListener('input',calc);document.getElementById('item-markup').addEventListener('input',calc);
-function blob64(blob){return new Promise(resolve=>{if(!blob)return resolve('');const r=new FileReader();r.onload=()=>resolve(r.result.split(',')[1]);r.readAsDataURL(blob);});}
-async function saveItem(item){const fd=new FormData();fd.set('name',item.name);fd.set('cost',item.cost);fd.set('markup',item.markup);if(item.image)fd.set('image',item.image);const r=await fetch('/api/items',{method:'POST',body:fd});const d=await r.json();if(!r.ok)throw Error(d.error||'Could not save item');return d;}
-document.getElementById('item-form').addEventListener('submit',async e=>{e.preventDefault();const btn=document.getElementById('add-item');btn.disabled=true;try{await saveItem({name:document.getElementById('item-name').value,cost:document.getElementById('item-cost').value,markup:document.getElementById('item-markup').value,image:await blob64(selectedBlob)});document.getElementById('item-name').value='';document.getElementById('item-cost').value='';selection=null;selectedBlob=null;draw();calc();document.getElementById('scan-status').textContent='Item saved to your catalogue.';}catch(err){document.getElementById('scan-status').textContent=err.message;}finally{btn.disabled=false;}});
-document.getElementById('ai-scan').addEventListener('click',async()=>{if(!fileInput.files[0]){document.getElementById('scan-status').textContent='Upload a catalogue screenshot first.';return;}const status=document.getElementById('scan-status');status.textContent='AI is scanning your catalogue. This may take a little while…';const fd=new FormData();fd.append('image',fileInput.files[0]);try{const r=await fetch('/api/scan',{method:'POST',body:fd}),d=await r.json();if(!r.ok)throw Error(d.error);aiItems=d.items||[];renderResults();status.textContent=`Scan complete. ${aiItems.length} item(s) detected. Review before saving.`;}catch(err){status.textContent=err.message;}});
-function renderResults(){document.getElementById('result-count').textContent=`${aiItems.length} detected`;const root=document.getElementById('results-list');root.innerHTML='';if(!aiItems.length){root.innerHTML='<div class="muted-empty">No readable items were found. Try a clearer screenshot.</div>';return;}aiItems.forEach((it,index)=>{const row=document.createElement('div');row.className='result-row';const img=document.createElement('img');img.src='data:image/jpeg;base64,'+it.image;const name=document.createElement('input');name.value=it.name;name.setAttribute('aria-label','Item name');const cost=document.createElement('input');cost.type='number';cost.step='.01';cost.min='.01';cost.value=it.cost;cost.setAttribute('aria-label','Original price');const save=document.createElement('button');save.className='btn primary';save.textContent='Save item';save.onclick=async()=>{save.disabled=true;try{await saveItem({name:name.value,cost:cost.value,markup:it.markup,image:it.image});row.remove();document.getElementById('scan-status').textContent='Item saved. Open the catalogue to see it.';document.getElementById('result-count').textContent=`${root.children.length-1} remaining`;}catch(e){alert(e.message);save.disabled=false;}};const fields=document.createElement('div');fields.className='result-fields';fields.append(name,cost);row.append(img,fields,save);root.append(row);});}
-window.addEventListener('resize',fit);fit();calc();
+const fileInput = document.getElementById('catalogue-file');
+const canvas = document.getElementById('catalogue-canvas');
+const ctx = canvas.getContext('2d');
+const empty = document.getElementById('canvas-empty');
+let sourceImage = null;
+let selection = null;
+let dragStart = null;
+let selectedBlob = null;
+let aiItems = [];
+
+function draw() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!sourceImage) return;
+  const scale = Math.min(canvas.width / sourceImage.width, canvas.height / sourceImage.height);
+  const width = sourceImage.width * scale;
+  const height = sourceImage.height * scale;
+  const x = (canvas.width - width) / 2;
+  const y = (canvas.height - height) / 2;
+  canvas._map = { scale, x, y };
+  ctx.drawImage(sourceImage, x, y, width, height);
+  if (selection) {
+    ctx.strokeStyle = '#d8aa54';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(selection.x, selection.y, selection.w, selection.h);
+    ctx.fillStyle = 'rgba(216,170,84,.16)';
+    ctx.fillRect(selection.x, selection.y, selection.w, selection.h);
+  }
+}
+
+function fit() {
+  const rect = canvas.parentElement.getBoundingClientRect();
+  canvas.width = Math.max(320, rect.width * devicePixelRatio);
+  canvas.height = Math.max(250, rect.height * devicePixelRatio);
+  draw();
+}
+
+function loadFile(file) {
+  if (!file) return;
+  const img = new Image();
+  img.onload = () => {
+    sourceImage = img;
+    selection = null;
+    selectedBlob = null;
+    empty.style.display = 'none';
+    fit();
+  };
+  img.src = URL.createObjectURL(file);
+}
+
+fileInput.addEventListener('change', () => {
+  const files = Array.from(fileInput.files || []);
+  if (!files.length) return;
+  loadFile(files[0]);
+  document.getElementById('scan-status').textContent =
+    files.length > 1 ? `${files.length} photos selected. The first is shown for manual cropping.` : '';
+});
+
+const wrap = document.getElementById('canvas-wrap');
+wrap.addEventListener('dragover', event => event.preventDefault());
+wrap.addEventListener('drop', event => {
+  event.preventDefault();
+  const files = Array.from(event.dataTransfer.files || []).filter(file => file.type.startsWith('image/'));
+  if (!files.length) return;
+  const transfer = new DataTransfer();
+  files.forEach(file => transfer.items.add(file));
+  fileInput.files = transfer.files;
+  loadFile(files[0]);
+  document.getElementById('scan-status').textContent =
+    files.length > 1 ? `${files.length} photos selected. The first is shown for manual cropping.` : '';
+});
+
+function pos(event) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: (event.clientX - rect.left) * devicePixelRatio,
+    y: (event.clientY - rect.top) * devicePixelRatio
+  };
+}
+
+canvas.addEventListener('pointerdown', event => {
+  if (!sourceImage) return;
+  dragStart = pos(event);
+  selection = null;
+  canvas.setPointerCapture(event.pointerId);
+});
+
+canvas.addEventListener('pointermove', event => {
+  if (!dragStart) return;
+  const point = pos(event);
+  selection = {
+    x: Math.min(point.x, dragStart.x),
+    y: Math.min(point.y, dragStart.y),
+    w: Math.abs(point.x - dragStart.x),
+    h: Math.abs(point.y - dragStart.y)
+  };
+  draw();
+});
+
+canvas.addEventListener('pointerup', () => {
+  if (!dragStart) return;
+  dragStart = null;
+  if (!selection || selection.w < 5 || selection.h < 5) {
+    selection = null;
+    selectedBlob = null;
+    draw();
+    return;
+  }
+  const map = canvas._map;
+  const sx = (selection.x - map.x) / map.scale;
+  const sy = (selection.y - map.y) / map.scale;
+  const sw = selection.w / map.scale;
+  const sh = selection.h / map.scale;
+  const crop = document.createElement('canvas');
+  crop.width = sw;
+  crop.height = sh;
+  crop.getContext('2d').drawImage(sourceImage, sx, sy, sw, sh, 0, 0, sw, sh);
+  crop.toBlob(blob => { selectedBlob = blob; }, 'image/jpeg', 0.9);
+  draw();
+});
+
+document.getElementById('clear-crop').onclick = () => {
+  selection = null;
+  selectedBlob = null;
+  draw();
+};
+
+const money = amount => new Intl.NumberFormat('en-NZ', {
+  style: 'currency',
+  currency: 'NZD'
+}).format(Number(amount) || 0);
+
+function calc() {
+  const cost = Number(document.getElementById('item-cost').value) || 0;
+  const markup = Number(document.getElementById('item-markup').value) || 0;
+  document.getElementById('profit-value').textContent = money(cost * markup / 100);
+  document.getElementById('sell-value').textContent = money(cost * (1 + markup / 100));
+}
+
+document.getElementById('item-cost').addEventListener('input', calc);
+document.getElementById('item-markup').addEventListener('input', calc);
+
+function blob64(blob) {
+  return new Promise(resolve => {
+    if (!blob) return resolve('');
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.split(',')[1]);
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function saveItem(item) {
+  const form = new FormData();
+  form.set('name', item.name);
+  form.set('cost', item.cost);
+  form.set('markup', item.markup);
+  form.set('quantity', item.quantity || 1);
+  if (item.image) form.set('image', item.image);
+  const response = await fetch('/api/items', { method: 'POST', body: form });
+  const data = await response.json();
+  if (!response.ok) throw Error(data.error || 'Could not save item');
+  return data;
+}
+
+document.getElementById('item-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = document.getElementById('add-item');
+  button.disabled = true;
+  try {
+    const saved = await saveItem({
+      name: document.getElementById('item-name').value,
+      cost: document.getElementById('item-cost').value,
+      markup: document.getElementById('item-markup').value,
+      quantity: document.getElementById('item-quantity').value,
+      image: await blob64(selectedBlob)
+    });
+    document.getElementById('item-name').value = '';
+    document.getElementById('item-cost').value = '';
+    document.getElementById('item-quantity').value = '1';
+    selection = null;
+    selectedBlob = null;
+    draw();
+    calc();
+    document.getElementById('scan-status').textContent = saved.merged
+      ? `Quantity updated to ${saved.quantity} in your catalogue.`
+      : 'Item saved to your catalogue.';
+  } catch (error) {
+    document.getElementById('scan-status').textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+document.getElementById('ai-scan').addEventListener('click', async event => {
+  const files = Array.from(fileInput.files || []);
+  const status = document.getElementById('scan-status');
+  if (!files.length) {
+    status.textContent = 'Upload or drop at least one catalogue photo first.';
+    return;
+  }
+
+  const button = event.currentTarget;
+  button.disabled = true;
+  aiItems = [];
+  const failures = [];
+  for (let index = 0; index < files.length; index += 1) {
+    const file = files[index];
+    status.textContent = `Reading printed prices in photo ${index + 1} of ${files.length}: ${file.name}`;
+    const form = new FormData();
+    form.append('image', file);
+    try {
+      const response = await fetch('/api/scan', { method: 'POST', body: form });
+      const data = await response.json().catch(() => ({
+        error: `The server returned HTTP ${response.status}.`
+      }));
+      if (!response.ok) throw Error(data.error || `Scan failed with HTTP ${response.status}.`);
+      aiItems.push(...(data.items || []).map(item => ({ ...item, source: file.name })));
+    } catch (error) {
+      failures.push(`${file.name}: ${error.message}`);
+    }
+    renderResults();
+  }
+  const summary = `Scan complete. ${aiItems.length} item(s) detected in ${files.length} photo(s).`;
+  status.textContent = failures.length ? `${summary} Could not scan: ${failures.join(' ')}` : summary;
+  button.disabled = false;
+});
+
+function renderResults() {
+  document.getElementById('result-count').textContent = `${aiItems.length} detected`;
+  const root = document.getElementById('results-list');
+  root.innerHTML = '';
+  if (!aiItems.length) {
+    root.innerHTML = '<div class="muted-empty">No readable items were found. Try a clearer screenshot.</div>';
+    return;
+  }
+
+  aiItems.forEach(item => {
+    const row = document.createElement('div');
+    row.className = 'result-row';
+    const image = document.createElement('img');
+    image.src = `data:image/jpeg;base64,${item.image}`;
+    const fields = document.createElement('div');
+    fields.className = 'result-fields';
+    const name = document.createElement('input');
+    name.value = item.name;
+    name.setAttribute('aria-label', 'Item name');
+    const cost = document.createElement('input');
+    cost.type = 'number';
+    cost.step = '.01';
+    cost.min = '.01';
+    cost.value = item.cost;
+    cost.setAttribute('aria-label', 'Printed price per item');
+    const quantity = document.createElement('input');
+    quantity.type = 'number';
+    quantity.step = '1';
+    quantity.min = '1';
+    quantity.value = item.quantity || 1;
+    quantity.setAttribute('aria-label', 'Quantity');
+    const source = document.createElement('small');
+    source.className = 'result-source';
+    source.textContent = `From ${item.source}`;
+    fields.append(name, cost, source, quantity);
+
+    const save = document.createElement('button');
+    save.className = 'btn primary';
+    save.textContent = 'Save item';
+    save.onclick = async () => {
+      save.disabled = true;
+      try {
+        const saved = await saveItem({
+          name: name.value,
+          cost: cost.value,
+          markup: item.markup,
+          quantity: quantity.value,
+          image: item.image
+        });
+        row.remove();
+        document.getElementById('result-count').textContent =
+          `${root.querySelectorAll('.result-row').length} remaining`;
+        document.getElementById('scan-status').textContent = saved.merged
+          ? `Quantity updated to ${saved.quantity}.`
+          : `Saved ${saved.quantity} item(s) to the catalogue.`;
+      } catch (error) {
+        alert(error.message);
+        save.disabled = false;
+      }
+    };
+    row.append(image, fields, save);
+    root.append(row);
+  });
+}
+
+window.addEventListener('resize', fit);
+fit();
+calc();
