@@ -4,7 +4,7 @@ A browser-based rebuild of the supplied Windows Item Snipper application.
 
 ## Included features
 - Dark responsive business dashboard with catalogue totals and potential profit.
-- Upload several catalogue screenshots or select a whole image folder for OCR; manually drag to crop an item.
+- Upload several catalogue screenshots, select a local image folder, or load the committed Pawn Shop Items photos for OCR; manually drag to crop an item.
 - Local Tesseract OCR scans the printed prices and readable item text on catalogue cards without sending images to an external AI service.
 - Duplicate item names with the same unit price and markup are combined into one catalogue row with a quantity.
 - Review/edit OCR-detected names and prices before saving.

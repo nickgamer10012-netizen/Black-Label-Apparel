@@ -75,6 +75,35 @@ folderInput.addEventListener('change', () => {
     `${selectedFiles.length} photos selected from ${folderName}.`;
 });
 
+document.getElementById('load-repository-photos').addEventListener('click', async event => {
+  const button = event.currentTarget;
+  const status = document.getElementById('scan-status');
+  button.disabled = true;
+  try {
+    const response = await fetch('/api/repository-photos');
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw Error(data.error || `Could not load repository photos (HTTP ${response.status}).`);
+
+    const files = await Promise.all(data.photos.map(async photo => {
+      const photoResponse = await fetch(photo.url);
+      if (!photoResponse.ok) throw Error(`Could not load ${photo.name} (HTTP ${photoResponse.status}).`);
+      const blob = await photoResponse.blob();
+      return new File([blob], photo.name, { type: blob.type });
+    }));
+    if (!files.length) throw Error('No repository photos were found.');
+
+    fileInput.value = '';
+    folderInput.value = '';
+    selectedFiles = files;
+    loadFile(selectedFiles[0]);
+    status.textContent = `${files.length} photos loaded from Pawn Shop Items. Click Scan selected photos with OCR.`;
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 const wrap = document.getElementById('canvas-wrap');
 wrap.addEventListener('dragover', event => event.preventDefault());
 wrap.addEventListener('drop', event => {

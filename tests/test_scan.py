@@ -74,6 +74,23 @@ class CatalogueScanTests(unittest.TestCase):
         self.assertEqual(response.status_code, 503)
         self.assertIn("local OCR engine is unavailable", response.get_json()["error"])
 
+    def test_lists_and_serves_photos_committed_with_the_repository(self):
+        with app.test_client() as client:
+            manifest_response = client.get("/api/repository-photos")
+            self.assertEqual(manifest_response.status_code, 200)
+            photos = manifest_response.get_json()["photos"]
+            names = {photo["name"] for photo in photos}
+            self.assertIn("2.PNG", names)
+            self.assertIn("Capture.PNG", names)
+
+            image_response = client.get(next(
+                photo["url"] for photo in photos if photo["name"] == "2.PNG"
+            ))
+            self.assertEqual(image_response.status_code, 200)
+            self.assertEqual(image_response.mimetype, "image/png")
+            image_response.close()
+            self.assertEqual(client.get("/api/repository-photos/README.md").status_code, 404)
+
     def test_saving_same_item_increases_quantity_instead_of_adding_a_row(self):
         name = "Quantity test ring"
         with app.test_client() as client:
@@ -92,7 +109,9 @@ class CatalogueScanTests(unittest.TestCase):
                 self.assertEqual(second.get_json()["quantity"], 3)
                 item_id = second.get_json()["id"]
                 self.assertIn(b"Black Label Apparel", client.get("/").data)
-                self.assertIn(b"Choose folder", client.get("/snipper").data)
+                snipper_page = client.get("/snipper")
+                self.assertIn(b"Choose folder", snipper_page.data)
+                self.assertIn(b"Load Pawn Shop Items", snipper_page.data)
                 edit_page = client.get(f"/items/{item_id}/edit")
                 self.assertEqual(edit_page.status_code, 200)
                 self.assertIn(b'value="3"', edit_page.data)

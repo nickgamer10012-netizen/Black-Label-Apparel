@@ -2,7 +2,7 @@ import os, io, csv, base64, secrets, re
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime, timezone
 from functools import wraps
-from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify, Response
+from flask import Flask, render_template, request, redirect, url_for, flash, session, jsonify, Response, send_from_directory
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import inspect, text
 from PIL import Image, ImageEnhance, ImageOps, UnidentifiedImageError
@@ -19,6 +19,8 @@ app.config.update(
     SQLALCHEMY_TRACK_MODIFICATIONS=False,
     MAX_CONTENT_LENGTH=18 * 1024 * 1024,
 )
+PAWN_SHOP_ITEMS_DIR = os.path.join(app.root_path, "pawn shop items")
+CATALOGUE_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 db = SQLAlchemy(app)
 
 class Item(db.Model):
@@ -96,6 +98,32 @@ def dashboard():
 @login_required
 def snipper():
     return render_template("snipper.html")
+
+@app.route("/api/repository-photos")
+@login_required
+def repository_photos():
+    try:
+        with os.scandir(PAWN_SHOP_ITEMS_DIR) as entries:
+            filenames = sorted(
+                entry.name for entry in entries
+                if entry.is_file(follow_symlinks=False)
+                and os.path.splitext(entry.name)[1].lower() in CATALOGUE_IMAGE_EXTENSIONS
+            )
+    except FileNotFoundError:
+        return jsonify(error="The Pawn Shop Items folder is not available in this deployment."), 404
+    if not filenames:
+        return jsonify(error="No supported photos were found in the Pawn Shop Items folder."), 404
+    return jsonify(photos=[
+        {"name": filename, "url": url_for("repository_photo", filename=filename)}
+        for filename in filenames
+    ])
+
+@app.route("/api/repository-photos/<path:filename>")
+@login_required
+def repository_photo(filename):
+    if os.path.splitext(filename)[1].lower() not in CATALOGUE_IMAGE_EXTENSIONS:
+        return jsonify(error="Unsupported photo type."), 404
+    return send_from_directory(PAWN_SHOP_ITEMS_DIR, filename)
 
 def _read_ocr_tokens(image):
     scale = max(1, min(4, 1800 / max(image.size)))
